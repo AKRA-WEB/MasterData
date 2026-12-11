@@ -13,7 +13,10 @@
     permission_denied:'สิทธิ์ของคุณไม่อนุญาตให้ทำรายการนี้ ติดต่อผู้ดูแลผ่าน Main',
     invalid_session:'เซสชันหมดอายุ กรุณาเปิดแอปจาก Main อีกครั้ง',
     duplicate_code:'รหัสนี้มีอยู่แล้ว กรุณาค้นหารายการเดิมก่อนเพิ่ม',
-    session_changed:'เซสชันหรือบัญชีเปลี่ยนแล้ว กรุณาเปิดแอปจาก Main และตรวจผลก่อนทำซ้ำ'
+    session_changed:'เซสชันหรือบัญชีเปลี่ยนแล้ว กรุณาเปิดแอปจาก Main และตรวจผลก่อนทำซ้ำ',
+    stale_queue_item:'รายการคิวนี้มีการอัปเดตแล้ว กรุณาโหลดคิวล่าสุดก่อนดำเนินการ',
+    already_decided:'รายการคิวนี้ถูกดำเนินการไปแล้ว กรุณาโหลดคิวล่าสุด',
+    invalid_queue_item:'ไม่พบรายการคิวที่เลือกหรือข้อมูลไม่ถูกต้อง'
   };
   function create(getSession, invalidated) {
     async function request(action, data) {
@@ -42,7 +45,7 @@
           throw error;
         } finally { clearTimeout(timeout); }
       };
-      return bridge && ['save', 'commitImport'].includes(action) ? bridge.runMutation(operation) : operation();
+      return bridge && ['save', 'commitImport', 'posposQueueApprove', 'posposQueueDismiss'].includes(action) ? bridge.runMutation(operation) : operation();
     }
     return {request};
   }

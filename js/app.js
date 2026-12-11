@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const CURRENT_VERSION = '20261122.01';
+  const CURRENT_VERSION = '20261211.01';
   const APP_ID = 'app-master-data', PORTAL = 'https://akra-web.github.io/Main/', STORAGE_KEY = 'akra_master_data_token';
   const meta = {
     products: {label:'สินค้า', singular:'สินค้า', manage:'manageProducts', import:'importProducts',
@@ -69,10 +69,38 @@
   function rowError(error) { const code = typeof error === 'string' ? error : error?.code; return rowErrorMessages[code] || 'ข้อมูลแถวนี้ยังใช้ไม่ได้ กรุณาตรวจค่าในไฟล์หรือจับคู่คอลัมน์ใหม่'; }
   function displayField(key, value) {
     if (value == null || value === '') return 'ยังไม่ระบุ';
-    return key === 'price' ? Number(value).toLocaleString('th-TH', {minimumFractionDigits:2, maximumFractionDigits:2}) + ' บาท' : value;
+    if (key === 'price') {
+      const numeric = Number(value);
+      return Number.isFinite(numeric) ? numeric.toLocaleString('th-TH', {minimumFractionDigits:2, maximumFractionDigits:2}) + ' บาท' : String(value);
+    }
+    return value;
   }
-  let session = null, accessRetry = null, authGeneration = 0, navigationGeneration = 0, listGeneration = 0, historyGeneration = 0, toastTimer, searchTimer;
-  const state = {dataset:'products', records:[], totals:{}, total:0, counts:{}, offset:0, limit:100, selected:null, savedRecord:null, search:'', status:'active', createdThisWeek:false, creationWindow:null, loading:false, listError:null, busy:false, mode:'view', draft:null, editRecord:null, errors:{}, confirm:false, pending:null, mobileDetail:false, history:[], historyLoading:false, historyError:'', view:'catalog', import:null};
+  function fieldLabel(dataset, key) {
+    if (key === 'active') return 'สถานะ';
+    return meta[dataset]?.fields.find(([fieldKey]) => fieldKey === key)?.[1] || key;
+  }
+  function emptyPosposQueue() {
+    return {
+      items:[], total:0,
+      counts:{pending:0, newProduct:0, productUpdate:0, approved:0, dismissed:0, resolved:0},
+      status:'pending', changeType:'all', search:'',
+      loading:false, error:'', busyId:null, lastAutoSyncAt:null
+    };
+  }
+  const formatQueueDateTime = value => {
+    const date = value ? new Date(value) : null;
+    return date && Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('th-TH', {timeZone:'Asia/Bangkok', dateStyle:'medium', timeStyle:'short'}).format(date) : '';
+  };
+  const queueWarningMessages = {
+    rename_downstream_impact:'การเปลี่ยนชื่อสินค้าอาจกระทบ PR/PO/GR, Stock W5/TRD และการค้นหาของ Case-Bot ที่อ้างอิงชื่อเดิม',
+    duplicate_name_risk:'พบชื่อสินค้าเดียวกันในรหัสอื่นแล้ว กรุณาตรวจสอบก่อนอนุมัติ',
+    missing_vendor:'สินค้านี้ยังไม่มี Vendor เดิมในระบบกลาง',
+    unit_change_impact:'การเปลี่ยนหน่วยนับอาจกระทบการเทียบราคาต่อหน่วยและเอกสารจัดซื้อ',
+    price_zero_override:'POSPOS ส่งราคาขายเป็น 0.00 บาท กรุณายืนยันว่าต้องการปรับราคาเป็นศูนย์',
+    not_ready_for_sale:'POSPOS ระบุว่ายังไม่พร้อมขาย (Not Ready For Sale) แต่ระบบจะคงสถานะใช้งานตามเดิมจนกว่าจะปิดใช้งานเอง'
+  };
+  let session = null, accessRetry = null, authGeneration = 0, navigationGeneration = 0, listGeneration = 0, historyGeneration = 0, queueGeneration = 0, queueBadgeGeneration = 0, toastTimer, searchTimer, queueBadgeTimer, queueSearchTimer;
+  const state = {dataset:'products', records:[], totals:{}, total:0, counts:{}, offset:0, limit:100, selected:null, savedRecord:null, search:'', status:'active', createdThisWeek:false, creationWindow:null, loading:false, listError:null, busy:false, mode:'view', draft:null, editRecord:null, errors:{}, confirm:false, pending:null, mobileDetail:false, history:[], historyLoading:false, historyError:'', view:'catalog', import:null, posposQueue:emptyPosposQueue()};
   const api = MasterDataAPI.create(() => session, invalidate);
   const permitted = key => MasterDataAPI.hasAdminRole(session) && Boolean(session?.perms?.[APP_ID]?.includes(key));
   const canManage = dataset => permitted(meta[dataset].manage);
@@ -85,10 +113,11 @@
   function toast(message) { clearTimeout(toastTimer); byId('toast').textContent = message; byId('toast').hidden = false; toastTimer = setTimeout(() => { byId('toast').hidden = true; }, 5000); }
   function message(text) { byId('app-message').textContent = text || ''; byId('app-message').hidden = !text; }
   function invalidate(text, failure) {
-    session = null; accessRetry = null; ++authGeneration; ++listGeneration; ++historyGeneration;
-    clearTimeout(searchTimer); clearTimeout(toastTimer);
-    Object.assign(state, {records:[], draft:null, editRecord:null, import:null, history:[], selected:null, savedRecord:null, totals:{}, total:0, counts:{}, offset:0, search:'', status:'active', createdThisWeek:false, creationWindow:null, busy:false, loading:false, listError:null, mode:'view', view:'catalog', pending:null, confirm:false, errors:{}, mobileDetail:false, historyLoading:false, historyError:''});
-    ['record-list','detail-panel','import-view','dataset-tabs','app-message','user-name'].forEach(id => { byId(id).replaceChildren(); });
+    session = null; accessRetry = null; ++authGeneration; ++listGeneration; ++historyGeneration; ++queueGeneration; ++queueBadgeGeneration;
+    clearTimeout(searchTimer); clearTimeout(toastTimer); clearTimeout(queueBadgeTimer); clearTimeout(queueSearchTimer);
+    Object.assign(state, {records:[], draft:null, editRecord:null, import:null, history:[], selected:null, savedRecord:null, totals:{}, total:0, counts:{}, offset:0, search:'', status:'active', createdThisWeek:false, creationWindow:null, busy:false, loading:false, listError:null, mode:'view', view:'catalog', pending:null, confirm:false, errors:{}, mobileDetail:false, historyLoading:false, historyError:'', posposQueue:emptyPosposQueue()});
+    ['record-list','detail-panel','import-view','pospos-queue-view','dataset-tabs','app-message','user-name'].forEach(id => { byId(id).replaceChildren(); });
+    byId('open-pospos-queue').hidden = true; byId('pospos-queue-badge').textContent = '0'; byId('pospos-queue-badge').hidden = true;
     byId('catalog-search').value = ''; byId('toast').replaceChildren(); byId('toast').hidden = true;
     byId('app-content').hidden = true; byId('session-screen').hidden = false;
     byId('session-message').textContent = text || 'กรุณาเปิดแอปจาก Main อีกครั้ง'; byId('session-message').setAttribute('role', 'alert'); byId('auth-retry').hidden = Boolean(failure?.home);
@@ -178,7 +207,11 @@
   function renderHistory() {
     if (state.historyLoading) return '<section class="history"><h3>ประวัติการแก้ไขข้อมูลกลาง</h3><p>กำลังโหลดประวัติ…</p></section>';
     if (state.historyError) return `<section class="history"><h3>ประวัติการแก้ไขข้อมูลกลาง</h3><p class="field-error">${esc(state.historyError)}</p><button class="button button-subtle" data-action="reload-history">ลองโหลดประวัติอีกครั้ง</button></section>`;
-    return `<section class="history"><h3>ประวัติการแก้ไขข้อมูลกลาง</h3>${!state.history.length ? '<p>ยังไม่มีประวัติการแก้ไขผ่านแอปนี้</p>' : `<ul>${state.history.map(entry => `<li>${esc({create:'สร้างรายการ',update:'แก้ไขรายละเอียด',import:'นำเข้าข้อมูล',deactivate:'ปิดใช้งาน',reactivate:'เปิดใช้งาน'}[entry.action] || entry.action)}<small>${esc(entry.actor || 'ผู้ใช้งาน')} · ${esc(new Date(entry.createdAt).toLocaleString('th-TH'))}</small></li>`).join('')}</ul>`}</section>`;
+    const labels = {create:'สร้างรายการ', update:'แก้ไขรายละเอียด', import:'นำเข้าข้อมูล', deactivate:'ปิดใช้งาน', reactivate:'เปิดใช้งาน', pospos_sync:'ซิงก์อัตโนมัติ POSPOS'};
+    return `<section class="history"><h3>ประวัติการแก้ไขข้อมูลกลาง</h3>${!state.history.length ? '<p>ยังไม่มีประวัติการแก้ไขผ่านแอปนี้</p>' : `<ul>${state.history.map(entry => {
+      const changes = Array.isArray(entry.changes) && entry.changes.length ? `<span class="history-changes">${entry.changes.map(change => esc(fieldLabel(state.dataset, change.key))).join(', ')}</span>` : '';
+      return `<li>${esc(labels[entry.action] || entry.action)}${changes}<small>${esc(entry.actor || 'ผู้ใช้งาน')} · ${esc(new Date(entry.createdAt).toLocaleString('th-TH'))}</small></li>`;
+    }).join('')}</ul>`}</section>`;
   }
   function renderDetail() {
     const panel = byId('detail-panel'), record = current(), item = meta[state.dataset];
@@ -199,18 +232,28 @@
     const statusConfirm = state.confirm ? `<div class="inline-confirm" role="alert"><strong>${record.active ? 'ปิดใช้งานรายการนี้?' : 'เปิดใช้งานรายการนี้อีกครั้ง?'}</strong><p>รายการและประวัติเดิมจะยังอยู่ในระบบ</p><div class="form-actions"><button class="button button-secondary" data-action="cancel-status" ${state.busy ? 'disabled' : ''}>ยกเลิก</button><button class="button button-primary" data-action="confirm-status" ${state.busy ? 'disabled' : ''}>${state.busy ? 'กำลังบันทึก…' : 'ยืนยัน' + (record.active ? 'ปิด' : 'เปิด') + 'ใช้งาน'}</button></div></div>` : '';
     panel.innerHTML = `${back}<div class="detail-topline"><span>รายละเอียด${item.singular}</span><span class="status-badge ${record.active ? '' : 'inactive'}">${record.active ? 'ใช้งานอยู่' : 'ปิดใช้งาน'}</span></div><div class="detail-icon">${icon(state.dataset)}</div><h2>${esc(record.name)}</h2><p class="detail-subtitle">${esc(record.code || 'ยังไม่ได้กำหนดรหัส')}</p>${canManage(state.dataset) ? '<button class="button button-secondary detail-primary-action" data-action="edit-record">แก้ไขรายละเอียด</button>' : '<p class="detail-help">คุณมีสิทธิ์ดูรายการนี้ หากต้องการแก้ไขให้ติดต่อผู้ดูแลใน Main</p>'}<dl class="detail-info">${fields().map(([key,label]) => `<div class="detail-field"><dt>${label}</dt><dd>${esc(displayField(key, record[key]))}</dd></div>`).join('')}${state.dataset === 'products' ? `<div class="detail-field"><dt>Vendor เดิม</dt><dd>${esc(record.vendor || 'ยังไม่ระบุ')}</dd></div>` : ''}</dl><p class="detail-help">${esc(item.note)}</p>${renderHistory()}${canManage(state.dataset) ? `<button class="deactivate-button" data-action="toggle-status">${record.active ? 'ปิดใช้งานรายการนี้' : 'เปิดใช้งานอีกครั้ง'}</button>` : ''}${statusConfirm}${pending}`;
   }
+  function renderQueueTrigger() {
+    const button = byId('open-pospos-queue'), badge = byId('pospos-queue-badge');
+    const show = Boolean(session && state.view === 'catalog' && state.dataset === 'products');
+    const pending = Number(state.posposQueue?.counts?.pending || 0);
+    button.hidden = !show;
+    button.disabled = state.busy || state.loading || Boolean(state.posposQueue?.busyId);
+    badge.textContent = pending > 99 ? '99+' : String(pending);
+    badge.hidden = !show || pending <= 0;
+  }
   function render() {
     if (!session) return;
-    const importing = state.view === 'import';
-    byId('catalog-view').hidden = importing; byId('import-view').hidden = !importing;
-    byId('add-record').hidden = importing || !canManage(state.dataset); byId('open-import').hidden = importing || !canImport(state.dataset);
+    const importing = state.view === 'import', queueing = state.view === 'posposQueue';
+    byId('catalog-view').hidden = importing || queueing; byId('import-view').hidden = !importing; byId('pospos-queue-view').hidden = !queueing;
+    byId('add-record').hidden = importing || queueing || !canManage(state.dataset); byId('open-import').hidden = importing || queueing || !canImport(state.dataset);
     byId('add-record').disabled = state.busy || state.loading; byId('open-import').disabled = state.busy || state.loading;
     byId('add-record').innerHTML = icon('plus') + 'เพิ่ม' + meta[state.dataset].singular; byId('open-import').innerHTML = icon('import') + 'นำเข้าข้อมูล'; byId('search-icon').innerHTML = icon('search');
-    byId('product-week-filter').hidden = importing || state.dataset !== 'products';
+    byId('product-week-filter').hidden = importing || queueing || state.dataset !== 'products';
     byId('created-this-week').checked = state.createdThisWeek;
     byId('created-this-week').disabled = state.busy || state.mode !== 'view';
     byId('creation-window').textContent = state.createdThisWeek && state.creationWindow ? addedDate(state.creationWindow.startAt) + ' – ' + addedDate(new Date(Date.parse(state.creationWindow.endAt) - 1).toISOString()) + ' · เวลาไทย' : 'จันทร์–อาทิตย์ · เวลาไทย · ตามวันที่เพิ่มเข้าระบบ';
-    if (importing) renderImport(); else { renderTabs(); renderList(); renderDetail(); byId('catalog-search').value = state.search; byId('status-filter').value = state.status; }
+    renderQueueTrigger();
+    if (importing) renderImport(); else if (queueing) renderPosposQueue(); else { renderTabs(); renderList(); renderDetail(); byId('catalog-search').value = state.search; byId('status-filter').value = state.status; }
   }
   async function loadList() {
     if (!session) return;
@@ -226,6 +269,10 @@
       if (state.records.some(record => record.id === state.selected)) state.savedRecord = null;
       else if (state.savedRecord?.id !== state.selected) state.selected = state.records[0]?.id || null;
       state.loading = false; render(); loadHistory();
+      if (dataset === 'products' && state.view === 'catalog') {
+        clearTimeout(queueBadgeTimer);
+        queueBadgeTimer = setTimeout(() => { loadPosposQueueBadge(); }, 0);
+      }
     } catch (error) {
       if (generation !== listGeneration || !session) return;
       if (error.code === 'session_changed') { const failure = listFailure(error); invalidate(`${failure.title} · ${failure.body}`, failure); window.AkraModule?.authRequired?.(PORTAL); return; }
@@ -239,7 +286,7 @@
     const networkFailure = {title:'เชื่อมต่อไม่ได้', body:'ตรวจสอบอินเทอร์เน็ตแล้วลองอีกครั้ง'};
     const serverFailure = {title:'ระบบขัดข้องชั่วคราว', body:'ลองอีกครั้งในอีกสักครู่ ถ้ายังไม่ได้ให้แจ้งผู้ดูแล'};
     if (['invalid_or_expired_token','invalid_session','session_changed','session_revoked','session_expired','main_signed_out','no_token','missing_token','shell_session_unavailable'].includes(reason)) return sessionFailure;
-    if (['stale_record','stale_review','review_expired','duplicate_code'].includes(reason)) return {title:'โหลดข้อมูลไม่สำเร็จ', body:error.message};
+    if (['stale_record','stale_review','review_expired','duplicate_code','stale_queue_item','already_decided','invalid_queue_item'].includes(reason)) return {title:'โหลดข้อมูลไม่สำเร็จ', body:error.message};
     if (reason === 'filter_unavailable') return {title:'ยังโหลดสินค้าเพิ่มใหม่ไม่ได้', body:'กรุณาโหลดหน้านี้ใหม่แล้วลองเลือกตัวกรองอีกครั้ง'};
     if (reason === 'permission_denied') return permissionFailure;
     if (['network_error','request_timeout','session_verify_timeout'].includes(reason)) return networkFailure;
@@ -276,6 +323,7 @@
     if (action.kind === 'back') { state.mobileDetail = false; render(); }
     if (action.kind === 'reload') { state.mobileDetail = false; loadList(); }
     if (action.kind === 'import' && canImport(state.dataset)) { state.view = 'import'; state.import = {dataset:state.dataset, step:1, file:null, sheet:0, header:1, mapping:{}, review:null, bindings:{}, notes:{}, error:'', skipErrors:false, result:null, uncertain:false}; render(); }
+    if (action.kind === 'posposQueue') { state.dataset = 'products'; state.view = 'posposQueue'; state.mobileDetail = false; render(); loadPosposQueue(); }
     syncDirty();
   }
   async function saveRecord(event) {
@@ -348,11 +396,181 @@
     catch (error) { if (generation !== authGeneration || state.import !== imp) return; imp.error = error.message; imp.uncertain = ['network_error','session_changed'].includes(error.code); }
     state.busy = false; renderImport(); byId('import-title')?.focus();
   }
+  async function loadPosposQueueBadge() {
+    if (!session || state.dataset !== 'products') return;
+    const generation = ++queueBadgeGeneration;
+    try {
+      const result = await api.request('posposQueueList', {dataset:'products', status:'pending', changeType:'all', search:'', limit:1, offset:0});
+      if (generation !== queueBadgeGeneration || !session || state.dataset !== 'products') return;
+      if (result?.counts) state.posposQueue.counts = {...emptyPosposQueue().counts, ...result.counts};
+      if (result && 'lastAutoSyncAt' in result) state.posposQueue.lastAutoSyncAt = result.lastAutoSyncAt || null;
+      renderQueueTrigger();
+    } catch (_) {
+      // Non-blocking: catalog list must stay usable even if queue badge check fails.
+    }
+  }
+  function renderPosposQueue() {
+    const q = state.posposQueue, view = byId('pospos-queue-view');
+    const activeId = document.activeElement?.id;
+    const busyAny = Boolean(state.busy || q.busyId);
+    const controlsDisabled = busyAny || q.loading;
+    const canApprove = canManage('products');
+    const statusLabels = {pending:'รอตรวจสอบ', approved:'อนุมัติแล้ว', dismissed:'ข้ามแล้ว', resolved:'ตรงกับข้อมูลแล้ว'};
+    const typeLabels = {new_product:'สินค้าใหม่', product_update:'แก้ไขข้อมูล'};
+    const lastSyncText = q.lastAutoSyncAt ? formatQueueDateTime(q.lastAutoSyncAt) : 'ยังไม่มีประวัติซิงก์อัตโนมัติ';
+    const counts = q.counts || emptyPosposQueue().counts;
+    const renderProposed = item => {
+      const proposed = item.proposed || {};
+      const keys = ['name','subname','category','unit','price','barcode'].filter(key => key in proposed && proposed[key] !== undefined);
+      if (!keys.length) return '';
+      return `<dl class="queue-proposed-grid">${keys.map(key => `<div><dt>${esc(fieldLabel('products', key))}</dt><dd>${esc(displayField(key, proposed[key]))}</dd></div>`).join('')}</dl>`;
+    };
+    const cards = q.items.map(item => {
+      const warnings = Array.isArray(item.warnings) ? item.warnings : [];
+      const diff = Array.isArray(item.diff) ? item.diff : [];
+      const isPending = item.status === 'pending';
+      const isItemBusy = q.busyId === item.id;
+      const itemTitle = item.proposed?.name || item.current?.name || item.sku;
+      const firstSeen = formatQueueDateTime(item.firstSeenAt), lastSeen = formatQueueDateTime(item.lastSeenAt);
+      const decidedAt = formatQueueDateTime(item.decidedAt);
+      return `<article class="queue-card" data-queue-id="${esc(item.id)}" data-queue-status="${esc(item.status)}" data-change-type="${esc(item.changeType)}">
+        <div class="queue-card-header">
+          <div>
+            <div class="queue-card-badges">
+              <span class="code-text">${esc(item.sku)}</span>
+              <span class="queue-type-badge ${esc(item.changeType)}">${esc(typeLabels[item.changeType] || item.changeType)}</span>
+              <span class="status-badge ${item.status === 'pending' ? '' : 'inactive'}">${esc(statusLabels[item.status] || item.status)}</span>
+              ${item.notReadyForSale ? '<span class="queue-not-ready-badge">POSPOS ยังไม่พร้อมขาย</span>' : ''}
+            </div>
+            <h3>${esc(itemTitle)}</h3>
+            ${firstSeen || lastSeen ? `<p class="queue-card-time">${firstSeen ? `พบครั้งแรก ${esc(firstSeen)}` : ''}${firstSeen && lastSeen ? ' · ' : ''}${lastSeen ? `อัปเดตล่าสุด ${esc(lastSeen)}` : ''}</p>` : ''}
+          </div>
+        </div>
+        ${warnings.length ? `<ul class="queue-warnings" aria-label="คำเตือน">${warnings.map(warning => `<li>${esc(queueWarningMessages[warning] || warning)}</li>`).join('')}</ul>` : ''}
+        ${diff.length ? `<div class="queue-diffs">${diff.map(change => `<div class="import-diff"><strong class="import-diff-label">${esc(fieldLabel('products', change.key))}</strong><div class="import-diff-values"><div><span>เดิมใน DATA</span><p>${esc(displayField(change.key, change.oldValue))}</p></div><span class="import-diff-arrow" aria-label="เปลี่ยนเป็น">${icon('chevron')}</span><div><span>จาก POSPOS</span><p>${esc(displayField(change.key, change.newValue))}</p></div></div></div>`).join('')}</div>` : renderProposed(item)}
+        ${!isPending && (item.decidedBy || decidedAt || item.decisionNote) ? `<p class="queue-decision-meta">ดำเนินการ: ${esc(item.decidedBy || 'ระบบ')}${decidedAt ? ` · ${esc(decidedAt)}` : ''}${item.decisionNote ? ` · ${esc(item.decisionNote)}` : ''}</p>` : ''}
+        ${isPending ? (canApprove ? `<div class="queue-card-actions"><button type="button" class="button button-primary" data-action="approve-pospos-queue" data-id="${esc(item.id)}" ${controlsDisabled ? 'disabled' : ''}>${isItemBusy ? 'กำลังดำเนินการ…' : 'อนุมัติและอัปเดต'}</button><button type="button" class="button button-secondary" data-action="dismiss-pospos-queue" data-id="${esc(item.id)}" ${controlsDisabled ? 'disabled' : ''}>ข้ามรายการนี้</button></div>` : '<p class="detail-help">คุณมีสิทธิ์ดูคิวนี้เท่านั้น หากต้องการอนุมัติหรือข้ามรายการต้องมีสิทธิ์จัดการสินค้า</p>') : ''}
+      </article>`;
+    }).join('');
+    const body = q.loading
+      ? '<div class="list-skeleton" role="status"><span>กำลังโหลดคิว POSPOS…</span><div></div><div></div></div>'
+      : q.items.length
+        ? `<div class="queue-list">${cards}</div>`
+        : `<div class="empty-state">${icon('search')}<h3>ไม่มีรายการในคิวที่ตรงกับตัวกรอง</h3><p>รายการสินค้าใหม่หรือการแก้ไขจาก POSPOS ที่รอการยืนยันจะแสดงที่นี่</p></div>`;
+    view.innerHTML = `<div class="import-top"><h2 id="pospos-queue-title" tabindex="-1">คิวตรวจสอบข้อมูลสินค้า POSPOS</h2><button type="button" class="button button-subtle" data-action="close-pospos-queue" ${busyAny ? 'disabled' : ''}>กลับรายการสินค้า</button></div>
+      <div class="queue-meta">
+        <div class="review-summary"><span><strong>${number(counts.pending)}</strong> รอตรวจ (ใหม่ ${number(counts.newProduct)} / แก้ไข ${number(counts.productUpdate)})</span><span><strong>${number(counts.approved)}</strong> อนุมัติแล้ว</span><span><strong>${number(counts.dismissed)}</strong> ข้ามแล้ว</span><span><strong>${number(counts.resolved)}</strong> ตรงกับข้อมูลแล้ว</span></div>
+        <span class="queue-last-sync">ซิงก์อัตโนมัติล่าสุด: ${esc(lastSyncText)}</span>
+      </div>
+      <div class="queue-filters">
+        <label class="search-control" for="pospos-queue-search"><span aria-hidden="true">${icon('search')}</span><input type="search" id="pospos-queue-search" value="${esc(q.search)}" placeholder="ค้นหารหัส SKU หรือชื่อสินค้า…" autocomplete="off" ${busyAny ? 'disabled' : ''}></label>
+        <label class="status-control"><span class="sr-only">กรองสถานะคิว</span><select id="pospos-queue-status" ${controlsDisabled ? 'disabled' : ''}>
+          <option value="pending" ${q.status === 'pending' ? 'selected' : ''}>รอตรวจสอบ</option>
+          <option value="approved" ${q.status === 'approved' ? 'selected' : ''}>อนุมัติแล้ว</option>
+          <option value="dismissed" ${q.status === 'dismissed' ? 'selected' : ''}>ข้ามแล้ว</option>
+          <option value="resolved" ${q.status === 'resolved' ? 'selected' : ''}>ตรงกับข้อมูลแล้ว</option>
+          <option value="all" ${q.status === 'all' ? 'selected' : ''}>ทุกสถานะ</option>
+        </select></label>
+        <label class="status-control"><span class="sr-only">กรองประเภทการเปลี่ยนแปลง</span><select id="pospos-queue-type" ${controlsDisabled ? 'disabled' : ''}>
+          <option value="all" ${q.changeType === 'all' ? 'selected' : ''}>ทุกประเภท</option>
+          <option value="new_product" ${q.changeType === 'new_product' ? 'selected' : ''}>สินค้าใหม่</option>
+          <option value="product_update" ${q.changeType === 'product_update' ? 'selected' : ''}>แก้ไขข้อมูลสินค้า</option>
+        </select></label>
+        <button type="button" class="button button-secondary" data-action="refresh-pospos-queue" ${controlsDisabled ? 'disabled' : ''}>โหลดล่าสุด</button>
+      </div>
+      ${q.error ? `<p class="field-error import-error" role="alert">${esc(q.error)}</p>` : ''}
+      ${body}`;
+    if (activeId === 'pospos-queue-search') {
+      const searchInput = byId('pospos-queue-search');
+      searchInput?.focus?.();
+      try { const len = searchInput?.value?.length || 0; searchInput?.setSelectionRange?.(len, len); } catch (_) {}
+    }
+  }
+  async function loadPosposQueue() {
+    if (!session) return;
+    const q = state.posposQueue, generation = ++queueGeneration;
+    q.loading = true; q.error = ''; renderPosposQueue();
+    try {
+      const result = await api.request('posposQueueList', {dataset:'products', status:q.status, changeType:q.changeType, search:String(q.search || '').trim(), limit:50, offset:0});
+      if (generation !== queueGeneration || !session) return;
+      q.items = Array.isArray(result?.items) ? result.items : [];
+      q.total = Number(result?.total ?? q.items.length);
+      q.counts = {...emptyPosposQueue().counts, ...(result?.counts || {})};
+      q.lastAutoSyncAt = result?.lastAutoSyncAt || null;
+      q.loading = false; q.error = '';
+      renderQueueTrigger();
+      if (state.view === 'posposQueue') renderPosposQueue();
+    } catch (error) {
+      if (generation !== queueGeneration || !session) return;
+      if (error.code === 'session_changed') { const failure = listFailure(error); invalidate(`${failure.title} · ${failure.body}`, failure); window.AkraModule?.authRequired?.(PORTAL); return; }
+      q.loading = false; q.error = error.message || 'โหลดคิว POSPOS ไม่สำเร็จ กรุณาลองอีกครั้ง';
+      if (state.view === 'posposQueue') renderPosposQueue();
+    }
+  }
+  async function approvePosposQueue(queueId) {
+    const q = state.posposQueue;
+    if (state.busy || q.busyId || !canManage('products')) return;
+    const item = q.items.find(row => row.id === queueId);
+    if (!item || item.status !== 'pending') return;
+    const generation = authGeneration;
+    q.busyId = queueId; q.error = ''; renderPosposQueue();
+    try {
+      const result = await api.request('posposQueueApprove', {dataset:'products', queueId:item.id, expectedFingerprint:item.fingerprint});
+      if (generation !== authGeneration || !session) return;
+      q.busyId = null;
+      await loadPosposQueue();
+      if (generation !== authGeneration || !session) return;
+      toast(result?.alreadyDecided ? 'รายการนี้ได้รับการอนุมัติไปแล้ว' : 'อนุมัติและอัปเดตสินค้าแล้ว');
+    } catch (error) {
+      if (generation !== authGeneration || !session) return;
+      q.busyId = null;
+      if (error.code === 'session_changed') { const failure = listFailure(error); invalidate(`${failure.title} · ${failure.body}`, failure); window.AkraModule?.authRequired?.(PORTAL); return; }
+      const messageText = error.message || 'อนุมัติรายการไม่สำเร็จ กรุณาลองอีกครั้ง';
+      if (error.code === 'stale_queue_item' || error.code === 'already_decided') {
+        await loadPosposQueue();
+        if (generation !== authGeneration || !session) return;
+      }
+      q.error = messageText;
+      renderPosposQueue();
+    }
+  }
+  async function dismissPosposQueue(queueId) {
+    const q = state.posposQueue;
+    if (state.busy || q.busyId || !canManage('products')) return;
+    const item = q.items.find(row => row.id === queueId);
+    if (!item || item.status !== 'pending') return;
+    const generation = authGeneration;
+    q.busyId = queueId; q.error = ''; renderPosposQueue();
+    try {
+      const result = await api.request('posposQueueDismiss', {dataset:'products', queueId:item.id, note:''});
+      if (generation !== authGeneration || !session) return;
+      q.busyId = null;
+      await loadPosposQueue();
+      if (generation !== authGeneration || !session) return;
+      toast(result?.alreadyDecided ? 'รายการนี้ถูกข้ามไปแล้ว' : 'ข้ามรายการในคิวแล้ว');
+    } catch (error) {
+      if (generation !== authGeneration || !session) return;
+      q.busyId = null;
+      if (error.code === 'session_changed') { const failure = listFailure(error); invalidate(`${failure.title} · ${failure.body}`, failure); window.AkraModule?.authRequired?.(PORTAL); return; }
+      const messageText = error.message || 'ข้ามรายการไม่สำเร็จ กรุณาลองอีกครั้ง';
+      if (error.code === 'stale_queue_item' || error.code === 'already_decided') {
+        await loadPosposQueue();
+        if (generation !== authGeneration || !session) return;
+      }
+      q.error = messageText;
+      renderPosposQueue();
+    }
+  }
   document.addEventListener('click', event => {
     const target = event.target.closest('[data-action]'); if (!target || target.disabled) return;
     const action = target.dataset.action;
-    if (action === 'home') { if (!state.busy) window.AkraModule.home(PORTAL); return; }
-    if (state.busy) return;
+    if (action === 'home') { if (!state.busy && !state.posposQueue.busyId) window.AkraModule.home(PORTAL); return; }
+    if (state.busy || state.posposQueue.busyId) return;
+    if (action === 'open-pospos-queue') navigate({kind:'posposQueue'});
+    if (action === 'close-pospos-queue') { ++navigationGeneration; ++queueGeneration; state.view = 'catalog'; state.mode = 'view'; state.savedRecord = null; state.mobileDetail = false; render(); loadList(); }
+    if (action === 'refresh-pospos-queue') loadPosposQueue();
+    if (action === 'approve-pospos-queue') approvePosposQueue(target.dataset.id);
+    if (action === 'dismiss-pospos-queue') dismissPosposQueue(target.dataset.id);
     if (action === 'dataset') navigate({kind:'dataset', dataset:target.dataset.dataset});
     if (action === 'select') navigate({kind:'select', id:target.dataset.id});
     if (action === 'back-list') navigate({kind:'back'});
@@ -379,11 +597,14 @@
   });
   document.addEventListener('input', event => {
     if (event.target.id === 'catalog-search' && state.mode === 'view' && !state.busy) { state.savedRecord = null; state.search = event.target.value; state.offset = 0; clearTimeout(searchTimer); ++listGeneration; searchTimer = setTimeout(loadList, 250); }
+    if (event.target.id === 'pospos-queue-search' && state.view === 'posposQueue' && !state.busy && !state.posposQueue.busyId) { state.posposQueue.search = event.target.value; clearTimeout(queueSearchTimer); ++queueGeneration; queueSearchTimer = setTimeout(loadPosposQueue, 250); }
     if (event.target.closest('#record-form') && event.target.name && !state.busy) { state.draft[event.target.name] = event.target.value; syncDirty(); }
   });
   document.addEventListener('change', async event => {
-    if (state.busy) return;
+    if (state.busy || state.posposQueue.busyId) return;
     const target = event.target;
+    if (target.id === 'pospos-queue-status' && state.view === 'posposQueue') { clearTimeout(queueSearchTimer); state.posposQueue.status = target.value; loadPosposQueue(); return; }
+    if (target.id === 'pospos-queue-type' && state.view === 'posposQueue') { clearTimeout(queueSearchTimer); state.posposQueue.changeType = target.value; loadPosposQueue(); return; }
     if (target.id === 'created-this-week' && state.dataset === 'products' && state.mode === 'view') { clearTimeout(searchTimer); state.createdThisWeek = target.checked; clearListScope(); loadList(); }
     if (target.id === 'status-filter' && state.mode === 'view' && !state.busy) { state.savedRecord = null; state.status = target.value; state.offset = 0; loadList(); }
     if (target.id === 'import-file' && target.files[0]) {
