@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const CURRENT_VERSION = '20261211.01';
+  const CURRENT_VERSION = '20261217.01', QUEUE_BADGE_CACHE_MS = 60000;
   const APP_ID = 'app-master-data', PORTAL = 'https://akra-web.github.io/Main/', STORAGE_KEY = 'akra_master_data_token';
   const meta = {
     products: {label:'สินค้า', singular:'สินค้า', manage:'manageProducts', import:'importProducts',
@@ -81,7 +81,7 @@
   }
   function emptyPosposQueue() {
     return {
-      items:[], total:0,
+      items:[], total:0, offset:0, limit:50,
       counts:{pending:0, newProduct:0, productUpdate:0, approved:0, dismissed:0, resolved:0},
       status:'pending', changeType:'all', search:'',
       loading:false, error:'', busyId:null, lastAutoSyncAt:null
@@ -99,7 +99,8 @@
     price_zero_override:'POSPOS ส่งราคาขายเป็น 0.00 บาท กรุณายืนยันว่าต้องการปรับราคาเป็นศูนย์',
     not_ready_for_sale:'POSPOS ระบุว่ายังไม่พร้อมขาย (Not Ready For Sale) แต่ระบบจะคงสถานะใช้งานตามเดิมจนกว่าจะปิดใช้งานเอง'
   };
-  let session = null, accessRetry = null, authGeneration = 0, navigationGeneration = 0, listGeneration = 0, historyGeneration = 0, queueGeneration = 0, queueBadgeGeneration = 0, toastTimer, searchTimer, queueBadgeTimer, queueSearchTimer;
+  let session = null, accessRetry = null, authGeneration = 0, navigationGeneration = 0, listGeneration = 0, historyGeneration = 0, queueGeneration = 0, queueBadgeGeneration = 0, queueBadgeFetchedAt = 0, toastTimer, searchTimer, queueBadgeTimer, queueSearchTimer;
+  const isMobileViewport = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width:680px)').matches;
   const state = {dataset:'products', records:[], totals:{}, total:0, counts:{}, offset:0, limit:100, selected:null, savedRecord:null, search:'', status:'active', createdThisWeek:false, creationWindow:null, loading:false, listError:null, busy:false, mode:'view', draft:null, editRecord:null, errors:{}, confirm:false, pending:null, mobileDetail:false, history:[], historyLoading:false, historyError:'', view:'catalog', import:null, posposQueue:emptyPosposQueue()};
   const api = MasterDataAPI.create(() => session, invalidate);
   const permitted = key => MasterDataAPI.hasAdminRole(session) && Boolean(session?.perms?.[APP_ID]?.includes(key));
@@ -113,7 +114,7 @@
   function toast(message) { clearTimeout(toastTimer); byId('toast').textContent = message; byId('toast').hidden = false; toastTimer = setTimeout(() => { byId('toast').hidden = true; }, 5000); }
   function message(text) { byId('app-message').textContent = text || ''; byId('app-message').hidden = !text; }
   function invalidate(text, failure) {
-    session = null; accessRetry = null; ++authGeneration; ++listGeneration; ++historyGeneration; ++queueGeneration; ++queueBadgeGeneration;
+    session = null; accessRetry = null; ++authGeneration; ++listGeneration; ++historyGeneration; ++queueGeneration; ++queueBadgeGeneration; queueBadgeFetchedAt = 0;
     clearTimeout(searchTimer); clearTimeout(toastTimer); clearTimeout(queueBadgeTimer); clearTimeout(queueSearchTimer);
     Object.assign(state, {records:[], draft:null, editRecord:null, import:null, history:[], selected:null, savedRecord:null, totals:{}, total:0, counts:{}, offset:0, search:'', status:'active', createdThisWeek:false, creationWindow:null, busy:false, loading:false, listError:null, mode:'view', view:'catalog', pending:null, confirm:false, errors:{}, mobileDetail:false, historyLoading:false, historyError:'', posposQueue:emptyPosposQueue()});
     ['record-list','detail-panel','import-view','pospos-queue-view','dataset-tabs','app-message','user-name'].forEach(id => { byId(id).replaceChildren(); });
@@ -138,14 +139,19 @@
       const token = bridge.embedded ? bridge.getToken() : sso || retryToken || saved;
       if (!token) throw Object.assign(new Error('no_token'), {code:'no_token'});
       attempt = {token, saved, stamp};
-      const user = await bridge.verifySession(APP_ID, token);
+      const versionPromise = fetch('version.json', {cache:'no-store'}).then(async response => {
+        if (!response.ok) throw Object.assign(new Error('version_unavailable'), {status:response.status});
+        return response.json();
+      });
+      const [userResult, versionResult] = await Promise.allSettled([bridge.verifySession(APP_ID, token), versionPromise]);
       if (generation !== authGeneration) return;
+      if (userResult.status === 'rejected') throw userResult.reason;
+      const user = userResult.value;
       if (!bridge.embedded) { let latest = ''; try { latest = localStorage.getItem(STORAGE_KEY) || ''; } catch (_) {} if (latest !== saved) throw Object.assign(new Error('session_changed'), {code:'session_changed'}); }
       if (!MasterDataAPI.hasAdminRole(user)) throw Object.assign(new Error('permission_denied'), {code:'permission_denied'});
       if (user.mustChangePassword || !user.perms?.[APP_ID]?.includes('viewMasterData')) throw Object.assign(new Error('permission_denied'), {code:'permission_denied'});
-      const response = await fetch('version.json', {cache:'no-store'});
-      if (!response.ok) throw Object.assign(new Error('version_unavailable'), {status:response.status});
-      if ((await response.json()).version !== CURRENT_VERSION) throw Object.assign(new Error('app_version_changed'), {code:'app_version_changed'});
+      if (versionResult.status === 'rejected') throw versionResult.reason;
+      if (versionResult.value?.version !== CURRENT_VERSION) throw Object.assign(new Error('app_version_changed'), {code:'app_version_changed'});
       if (generation !== authGeneration) return;
       session = {...user, token};
       accessRetry = null;
@@ -268,8 +274,9 @@
       if (createdThisWeek && !state.records.some(record => record.id === state.selected)) state.savedRecord = null;
       if (state.records.some(record => record.id === state.selected)) state.savedRecord = null;
       else if (state.savedRecord?.id !== state.selected) state.selected = state.records[0]?.id || null;
-      state.loading = false; render(); loadHistory();
-      if (dataset === 'products' && state.view === 'catalog') {
+      state.loading = false; render();
+      if (!isMobileViewport() || state.mobileDetail) loadHistory();
+      if (dataset === 'products' && state.view === 'catalog' && Date.now() - queueBadgeFetchedAt >= QUEUE_BADGE_CACHE_MS) {
         clearTimeout(queueBadgeTimer);
         queueBadgeTimer = setTimeout(() => { loadPosposQueueBadge(); }, 0);
       }
@@ -322,8 +329,8 @@
     if (action.kind === 'add' && canManage(state.dataset)) { state.mode = 'add'; state.draft = Object.fromEntries(fields().map(([key]) => [key,''])); state.mobileDetail = true; renderDetail(); byId('field-code').focus(); }
     if (action.kind === 'back') { state.mobileDetail = false; render(); }
     if (action.kind === 'reload') { state.mobileDetail = false; loadList(); }
-    if (action.kind === 'import' && canImport(state.dataset)) { state.view = 'import'; state.import = {dataset:state.dataset, step:1, file:null, sheet:0, header:1, mapping:{}, review:null, bindings:{}, notes:{}, error:'', skipErrors:false, result:null, uncertain:false}; render(); }
-    if (action.kind === 'posposQueue') { state.dataset = 'products'; state.view = 'posposQueue'; state.mobileDetail = false; render(); loadPosposQueue(); }
+    if (action.kind === 'import' && canImport(state.dataset)) { state.view = 'import'; state.import = {dataset:state.dataset, step:1, file:null, sheet:0, header:1, mapping:{}, review:null, bindings:{}, notes:{}, error:'', skipErrors:false, result:null, uncertain:false}; if (typeof MasterDataImport !== 'undefined') MasterDataImport.loadXLSX?.().catch(() => {}); render(); }
+    if (action.kind === 'posposQueue') { state.dataset = 'products'; state.view = 'posposQueue'; state.mobileDetail = false; state.posposQueue.offset = 0; state.posposQueue.limit = 50; render(); loadPosposQueue(); }
     syncDirty();
   }
   async function saveRecord(event) {
@@ -402,6 +409,7 @@
     try {
       const result = await api.request('posposQueueList', {dataset:'products', status:'pending', changeType:'all', search:'', limit:1, offset:0});
       if (generation !== queueBadgeGeneration || !session || state.dataset !== 'products') return;
+      queueBadgeFetchedAt = Date.now();
       if (result?.counts) state.posposQueue.counts = {...emptyPosposQueue().counts, ...result.counts};
       if (result && 'lastAutoSyncAt' in result) state.posposQueue.lastAutoSyncAt = result.lastAutoSyncAt || null;
       renderQueueTrigger();
@@ -457,6 +465,12 @@
       : q.items.length
         ? `<div class="queue-list">${cards}</div>`
         : `<div class="empty-state">${icon('search')}<h3>ไม่มีรายการในคิวที่ตรงกับตัวกรอง</h3><p>รายการสินค้าใหม่หรือการแก้ไขจาก POSPOS ที่รอการยืนยันจะแสดงที่นี่</p></div>`;
+    const total = Number(q.total || 0), limit = Math.max(1, Number(q.limit || 50)), offset = Math.max(0, Number(q.offset || 0));
+    const start = q.items.length ? offset + 1 : 0, end = offset + q.items.length;
+    const page = Math.floor(offset / limit) + 1, totalPages = Math.max(1, Math.ceil(total / limit));
+    const pagination = !q.loading && (total > 0 || offset > 0)
+      ? `<div class="list-footer queue-footer"><span id="queue-list-count">แสดง ${number(start)}–${number(end)} จาก ${number(total)} รายการ</span><div class="pagination"><button class="button button-subtle" type="button" data-action="queue-previous-page" ${controlsDisabled || offset <= 0 ? 'disabled' : ''}>ก่อนหน้า</button><span id="queue-page-number">หน้า ${number(page)} จาก ${number(totalPages)}</span><button class="button button-subtle" type="button" data-action="queue-next-page" ${controlsDisabled || offset + limit >= total ? 'disabled' : ''}>ถัดไป</button></div></div>`
+      : '';
     view.innerHTML = `<div class="import-top"><h2 id="pospos-queue-title" tabindex="-1">คิวตรวจสอบข้อมูลสินค้า POSPOS</h2><button type="button" class="button button-subtle" data-action="close-pospos-queue" ${busyAny ? 'disabled' : ''}>กลับรายการสินค้า</button></div>
       <div class="queue-meta">
         <div class="review-summary"><span><strong>${number(counts.pending)}</strong> รอตรวจ (ใหม่ ${number(counts.newProduct)} / แก้ไข ${number(counts.productUpdate)})</span><span><strong>${number(counts.approved)}</strong> อนุมัติแล้ว</span><span><strong>${number(counts.dismissed)}</strong> ข้ามแล้ว</span><span><strong>${number(counts.resolved)}</strong> ตรงกับข้อมูลแล้ว</span></div>
@@ -479,7 +493,7 @@
         <button type="button" class="button button-secondary" data-action="refresh-pospos-queue" ${controlsDisabled ? 'disabled' : ''}>โหลดล่าสุด</button>
       </div>
       ${q.error ? `<p class="field-error import-error" role="alert">${esc(q.error)}</p>` : ''}
-      ${body}`;
+      ${body}${pagination}`;
     if (activeId === 'pospos-queue-search') {
       const searchInput = byId('pospos-queue-search');
       searchInput?.focus?.();
@@ -488,16 +502,21 @@
   }
   async function loadPosposQueue() {
     if (!session) return;
-    const q = state.posposQueue, generation = ++queueGeneration;
+    const q = state.posposQueue, generation = ++queueGeneration, limit = Math.max(1, Number(q.limit || 50)), offset = Math.max(0, Number(q.offset || 0));
     q.loading = true; q.error = ''; renderPosposQueue();
     try {
-      const result = await api.request('posposQueueList', {dataset:'products', status:q.status, changeType:q.changeType, search:String(q.search || '').trim(), limit:50, offset:0});
+      const result = await api.request('posposQueueList', {dataset:'products', status:q.status, changeType:q.changeType, search:String(q.search || '').trim(), limit, offset});
       if (generation !== queueGeneration || !session) return;
       q.items = Array.isArray(result?.items) ? result.items : [];
       q.total = Number(result?.total ?? q.items.length);
+      if (!q.items.length && q.total > 0 && offset > 0) {
+        q.offset = Math.max(0, Math.floor((q.total - 1) / limit) * limit);
+        return loadPosposQueue();
+      }
       q.counts = {...emptyPosposQueue().counts, ...(result?.counts || {})};
       q.lastAutoSyncAt = result?.lastAutoSyncAt || null;
       q.loading = false; q.error = '';
+      queueBadgeFetchedAt = Date.now();
       renderQueueTrigger();
       if (state.view === 'posposQueue') renderPosposQueue();
     } catch (error) {
@@ -513,7 +532,7 @@
     const item = q.items.find(row => row.id === queueId);
     if (!item || item.status !== 'pending') return;
     const generation = authGeneration;
-    q.busyId = queueId; q.error = ''; renderPosposQueue();
+    q.busyId = queueId; q.error = ''; queueBadgeFetchedAt = 0; renderPosposQueue();
     try {
       const result = await api.request('posposQueueApprove', {dataset:'products', queueId:item.id, expectedFingerprint:item.fingerprint});
       if (generation !== authGeneration || !session) return;
@@ -540,7 +559,7 @@
     const item = q.items.find(row => row.id === queueId);
     if (!item || item.status !== 'pending') return;
     const generation = authGeneration;
-    q.busyId = queueId; q.error = ''; renderPosposQueue();
+    q.busyId = queueId; q.error = ''; queueBadgeFetchedAt = 0; renderPosposQueue();
     try {
       const result = await api.request('posposQueueDismiss', {dataset:'products', queueId:item.id, note:''});
       if (generation !== authGeneration || !session) return;
@@ -569,6 +588,7 @@
     if (action === 'open-pospos-queue') navigate({kind:'posposQueue'});
     if (action === 'close-pospos-queue') { ++navigationGeneration; ++queueGeneration; state.view = 'catalog'; state.mode = 'view'; state.savedRecord = null; state.mobileDetail = false; render(); loadList(); }
     if (action === 'refresh-pospos-queue') loadPosposQueue();
+    if (action === 'queue-previous-page' || action === 'queue-next-page') { const q = state.posposQueue; q.offset = Math.max(0, q.offset + (action === 'queue-next-page' ? q.limit : -q.limit)); loadPosposQueue(); }
     if (action === 'approve-pospos-queue') approvePosposQueue(target.dataset.id);
     if (action === 'dismiss-pospos-queue') dismissPosposQueue(target.dataset.id);
     if (action === 'dataset') navigate({kind:'dataset', dataset:target.dataset.dataset});
@@ -597,19 +617,22 @@
   });
   document.addEventListener('input', event => {
     if (event.target.id === 'catalog-search' && state.mode === 'view' && !state.busy) { state.savedRecord = null; state.search = event.target.value; state.offset = 0; clearTimeout(searchTimer); ++listGeneration; searchTimer = setTimeout(loadList, 250); }
-    if (event.target.id === 'pospos-queue-search' && state.view === 'posposQueue' && !state.busy && !state.posposQueue.busyId) { state.posposQueue.search = event.target.value; clearTimeout(queueSearchTimer); ++queueGeneration; queueSearchTimer = setTimeout(loadPosposQueue, 250); }
+    if (event.target.id === 'pospos-queue-search' && state.view === 'posposQueue' && !state.busy && !state.posposQueue.busyId) { state.posposQueue.search = event.target.value; state.posposQueue.offset = 0; clearTimeout(queueSearchTimer); ++queueGeneration; queueSearchTimer = setTimeout(loadPosposQueue, 250); }
     if (event.target.closest('#record-form') && event.target.name && !state.busy) { state.draft[event.target.name] = event.target.value; syncDirty(); }
   });
   document.addEventListener('change', async event => {
     if (state.busy || state.posposQueue.busyId) return;
     const target = event.target;
-    if (target.id === 'pospos-queue-status' && state.view === 'posposQueue') { clearTimeout(queueSearchTimer); state.posposQueue.status = target.value; loadPosposQueue(); return; }
-    if (target.id === 'pospos-queue-type' && state.view === 'posposQueue') { clearTimeout(queueSearchTimer); state.posposQueue.changeType = target.value; loadPosposQueue(); return; }
+    if (target.id === 'pospos-queue-status' && state.view === 'posposQueue') { clearTimeout(queueSearchTimer); state.posposQueue.status = target.value; state.posposQueue.offset = 0; loadPosposQueue(); return; }
+    if (target.id === 'pospos-queue-type' && state.view === 'posposQueue') { clearTimeout(queueSearchTimer); state.posposQueue.changeType = target.value; state.posposQueue.offset = 0; loadPosposQueue(); return; }
     if (target.id === 'created-this-week' && state.dataset === 'products' && state.mode === 'view') { clearTimeout(searchTimer); state.createdThisWeek = target.checked; clearListScope(); loadList(); }
     if (target.id === 'status-filter' && state.mode === 'view' && !state.busy) { state.savedRecord = null; state.status = target.value; state.offset = 0; loadList(); }
     if (target.id === 'import-file' && target.files[0]) {
-      const imp = state.import; state.busy = true; imp.error = ''; renderImport();
-      try { imp.file = await MasterDataImport.readFile(target.files[0], window.XLSX); }
+      const imp = state.import, file = target.files[0]; state.busy = true; imp.error = ''; renderImport();
+      try {
+        const xlsx = /\.xlsx?$/i.test(file.name) && typeof window !== 'undefined' && !window.XLSX && MasterDataImport.loadXLSX ? await MasterDataImport.loadXLSX() : (typeof window !== 'undefined' ? window.XLSX : null);
+        imp.file = await MasterDataImport.readFile(file, xlsx);
+      }
       catch (error) { imp.file = null; imp.error = error.message; }
       if (state.import === imp && session) { state.busy = false; renderImport(); syncDirty(); }
     }

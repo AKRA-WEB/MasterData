@@ -59,3 +59,41 @@ test('large, unsupported, empty and malformed worksheet inputs fail visibly', as
   assert.throws(()=>parser.fromWorkbook({SheetNames:['Huge'],Sheets:{Huge:{'!ref':'A1:B10052'}}},XLSX),/ใหญ่เกิน/);
   assert.throws(()=>parser.mappedRows(sheet([['Code'],['001']]),0,{code:'0'}),/หัวตาราง/);
 });
+
+test('loadXLSX dynamically injects script once, caches promise, and resets on error', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '../js/import-parser.js'), 'utf8');
+  const appended = [];
+  const context = vm.createContext({
+    window: {},
+    document: {
+      querySelector: () => null,
+      createElement: () => ({ src: '', async: false, dataset: {}, remove() {} }),
+      head: { appendChild(el) { appended.push(el); } }
+    }
+  });
+  context.window.window = context.window;
+  context.self = context.window;
+  vm.runInContext(source, context);
+  const mod = context.window.MasterDataImport;
+
+  // 1. Error resets cached promise so next attempt can inject again
+  const pFail = mod.loadXLSX();
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].src, 'assets/vendor/xlsx-0.20.3.full.min.js');
+  appended[0].onerror();
+  await assert.rejects(pFail, /โหลดตัวอ่าน Excel ไม่สำเร็จ/);
+
+  // 2. Concurrent calls share single script tag & promise
+  const p1 = mod.loadXLSX();
+  const p2 = mod.loadXLSX();
+  assert.equal(appended.length, 2);
+  assert.equal(p1, p2);
+  context.window.XLSX = { version: '0.20.3' };
+  appended[1].onload();
+  assert.equal(await p1, context.window.XLSX);
+  assert.equal(await mod.loadXLSX(), context.window.XLSX);
+  assert.equal(appended.length, 2);
+});

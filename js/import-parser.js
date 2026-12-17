@@ -5,6 +5,44 @@
 }(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
   const MAX_ROWS = 10000, MAX_COLUMNS = 100, MAX_FILE_BYTES = 10 * 1024 * 1024;
+  let xlsxPromise = null;
+  function loadXLSX() {
+    if (typeof window !== 'undefined' && window.XLSX) return Promise.resolve(window.XLSX);
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      return Promise.reject(new Error('ตัวอ่าน Excel ยังไม่พร้อม กรุณาโหลดแอปใหม่'));
+    }
+    if (!xlsxPromise) {
+      xlsxPromise = new Promise((resolve, reject) => {
+        const existing = typeof document.querySelector === 'function'
+          ? document.querySelector('script[data-xlsx-loader="true"], script[src*="xlsx-0.20.3.full.min.js"]')
+          : null;
+        const finish = () => {
+          if (typeof window !== 'undefined' && window.XLSX) resolve(window.XLSX);
+          else { xlsxPromise = null; reject(new Error('ตัวอ่าน Excel ยังไม่พร้อม กรุณาโหลดแอปใหม่')); }
+        };
+        const fail = scriptEl => {
+          xlsxPromise = null;
+          scriptEl?.remove?.();
+          reject(new Error('โหลดตัวอ่าน Excel ไม่สำเร็จ กรุณาลองใหม่'));
+        };
+        if (existing) {
+          if (typeof window !== 'undefined' && window.XLSX) { resolve(window.XLSX); return; }
+          existing.addEventListener?.('load', finish, {once:true});
+          existing.addEventListener?.('error', () => fail(null), {once:true});
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = 'assets/vendor/xlsx-0.20.3.full.min.js';
+        script.async = true;
+        if (script.dataset) script.dataset.xlsxLoader = 'true';
+        else script.setAttribute?.('data-xlsx-loader', 'true');
+        script.onload = finish;
+        script.onerror = () => fail(script);
+        (document.head || document.body || document.documentElement).appendChild(script);
+      });
+    }
+    return xlsxPromise;
+  }
   const aliases = {
     code: ['product code', 'sku', 'code', 'customer id', 'รหัสสินค้า', 'รหัส vendor', 'รหัสสมาชิก'],
     name: ['product name', 'vendor name', 'name', 'customer name', 'ชื่อสินค้า', 'ชื่อ vendor', 'ชื่อสมาชิก'],
@@ -66,7 +104,10 @@
     if (file.size > MAX_FILE_BYTES) throw new Error('ไฟล์ใหญ่เกิน 10 MB กรุณาแบ่งไฟล์ก่อนนำเข้า');
     if (/\.csv$/i.test(file.name)) return {name:file.name, sheets:[{name:'CSV', rows:parseCSV(await file.text())}]};
     if (!/\.xlsx$/i.test(file.name)) throw new Error('รองรับไฟล์ .xlsx และ .csv');
-    if (!XLSX) throw new Error('ตัวอ่าน Excel ยังไม่พร้อม กรุณาโหลดแอปใหม่');
+    if (!XLSX) {
+      if (typeof document !== 'undefined' && typeof document.createElement === 'function') XLSX = await loadXLSX();
+      else throw new Error('ตัวอ่าน Excel ยังไม่พร้อม กรุณาโหลดแอปใหม่');
+    }
     const workbook = XLSX.read(await file.arrayBuffer(), {type:'array', cellText:true, cellNF:true, cellFormula:true, sheetRows:MAX_ROWS + 51});
     return {...fromWorkbook(workbook, XLSX), name:file.name};
   }
@@ -139,5 +180,5 @@
     if (mapped.length > MAX_ROWS) throw new Error('รองรับครั้งละ 10,000 รายการ กรุณาแบ่งไฟล์');
     return {rows:mapped, notes};
   }
-  return {MAX_ROWS, MAX_FILE_BYTES, parseCSV, fromWorkbook, readFile, headers, suggestHeader, suggestMapping, mappedRows, forbiddenHeader, parsePrice};
+  return {MAX_ROWS, MAX_FILE_BYTES, parseCSV, fromWorkbook, readFile, loadXLSX, headers, suggestHeader, suggestMapping, mappedRows, forbiddenHeader, parsePrice};
 }));

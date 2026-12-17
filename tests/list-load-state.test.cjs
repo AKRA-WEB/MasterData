@@ -3,7 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const source=fs.readFileSync(path.join(__dirname,'../js/app.js'),'utf8');
 function fixture(options={}){
  const nodes=new Map(),requests=[],events={},storage=new Map(),location={search:'?sso=fixture-token',hash:'',pathname:'/'};const node=id=>{if(!nodes.has(id))nodes.set(id,{innerHTML:'',textContent:'',hidden:false,dataset:{},classList:{toggle(){}},setAttribute(){},replaceChildren(){this.innerHTML='';},addEventListener(){},focus(){},querySelectorAll:()=>[]});return nodes.get(id);};
- const c=vm.createContext({console,URLSearchParams,location,history:{replaceState(_state,_title,url){location.search=url.includes('?')?'?'+url.split('?')[1].split('#')[0]:'';}},localStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value)},fetch:async()=>({ok:true,json:async()=>({version:source.match(/CURRENT_VERSION = '([^']+)'/)[1]})}),setTimeout:()=>0,clearTimeout(){},window:{AkraModule:{markSaved(){},markDirty(){},verifySession:options.verifySession,authRequired:options.authRequired,sessionStamp:()=>storage.get('main-stamp')||'',watchSession(){},stopWatchingSession(){}},addEventListener(){}},
+ const c=vm.createContext({console,URLSearchParams,location,history:{replaceState(_state,_title,url){location.search=url.includes('?')?'?'+url.split('?')[1].split('#')[0]:'';}},localStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value)},fetch:options.fetch||(async()=>({ok:true,json:async()=>({version:source.match(/CURRENT_VERSION = '([^']+)'/)[1]})})),setTimeout:()=>0,clearTimeout(){},window:{matchMedia:options.matchMedia,AkraModule:{markSaved(){},markDirty(){},verifySession:options.verifySession,authRequired:options.authRequired,sessionStamp:()=>storage.get('main-stamp')||'',watchSession(){},stopWatchingSession(){}},addEventListener(){}},
   document:{getElementById:node,activeElement:{tagName:'BODY',closest:()=>null},querySelector:node,querySelectorAll:()=>[],body:{classList:{toggle(){}}},addEventListener:(name,fn)=>events[name]=fn},
   MasterDataAPI:{hasAdminRole:user=>user?.roles?.includes('ADMIN'),create:()=>({request:(action,data)=>new Promise((resolve,reject)=>requests.push({action,data,resolve,reject}))})}});
  // Suppress only startup authorization; expose lexical app functions in this isolated VM.
@@ -83,4 +83,29 @@ test('new success also fences a late failure and retains readable conflict/rate-
  assert.equal(f.app.state.records[0].id,'new');assert.doesNotMatch(f.node('record-list').innerHTML,/เชื่อมต่อไม่ได้/);
  const conflict=f.app.loadList();f.requests[3].reject(Object.assign(new Error('รายการนี้มีการแก้ไขแล้ว กรุณาโหลดข้อมูลล่าสุดก่อนบันทึก'),{code:'stale_record',status:409}));await conflict;assert.match(f.node('record-list').innerHTML,/รายการนี้มีการแก้ไขแล้ว/);assert.doesNotMatch(f.node('record-list').innerHTML,/ระบบขัดข้องชั่วคราว/);
  const limit=f.app.loadList();f.requests[4].reject(Object.assign(new Error('raw rate detail'),{code:'rate_limited',status:429}));await limit;assert.match(f.node('record-list').innerHTML,/มีคำขอจำนวนมาก/);assert.doesNotMatch(f.node('record-list').innerHTML,/raw rate detail|ระบบขัดข้องชั่วคราว/);
+});
+
+test('mobile viewport skips auto-loadHistory on loadList when detail panel is closed, and verifyAccess fetches version.json in parallel', async () => {
+ let fetchStartedBeforeVerifyResolved = false;
+ let resolveVerify;
+ const f = fixture({
+  matchMedia: query => ({ matches: query.includes('680px') }),
+  verifySession: () => new Promise(resolve => { resolveVerify = resolve; }),
+  fetch: async () => {
+   fetchStartedBeforeVerifyResolved = true;
+   return { ok: true, json: async () => ({ version: source.match(/CURRENT_VERSION = '([^']+)'/)[1] }) };
+  }
+ });
+ const access = f.app.verifyAccess();
+ assert.equal(fetchStartedBeforeVerifyResolved, true, 'version.json fetch must start in parallel with verifySession');
+ resolveVerify({ roles: ['ADMIN'], perms: { 'app-master-data': ['viewMasterData'] } });
+ await new Promise(setImmediate);
+ assert.equal(f.requests.length, 1);
+ assert.equal(f.requests[0].action, 'list');
+ f.reply(0, [{ id: 'p1', code: '001', name: 'สินค้ามือถือ', active: true }]);
+ await access;
+ assert.equal(f.requests.length, 1, 'mobile loadList must not auto-fetch history while detail panel is closed');
+ f.app.runNavigation({ kind: 'select', id: 'p1' });
+ assert.equal(f.requests.length, 2);
+ assert.equal(f.requests[1].action, 'history');
 });

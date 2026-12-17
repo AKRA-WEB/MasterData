@@ -108,12 +108,13 @@ function createAppFixture(perms = ['viewMasterData', 'manageProducts']) {
 
 const settle = () => new Promise(setImmediate);
 
-test('version parity matches 20261211.01 across version.json, js/app.js, and index.html assets', () => {
-  assert.equal(versionJson.version, '20261211.01');
-  assert.match(appSource, /const CURRENT_VERSION = '20261211\.01';/);
+test('version parity matches 20261217.01 across version.json, js/app.js, and index.html assets', () => {
+  assert.equal(versionJson.version, '20261217.01');
+  assert.match(appSource, /const CURRENT_VERSION = '20261217\.01'/);
   for (const asset of ['style.css', 'js/import-parser.js', 'js/api.js', 'js/app.js']) {
-    assert.ok(indexHtml.includes(`${asset}?v=20261211.01`), `Missing versioned reference for ${asset}`);
+    assert.ok(indexHtml.includes(`${asset}?v=20261217.01`), `Missing versioned reference for ${asset}`);
   }
+  assert.doesNotMatch(indexHtml, /<script[^>]+xlsx-0\.20\.3\.full\.min\.js/i, 'xlsx must be lazy-loaded, not eagerly scripted in index.html');
   assert.ok(indexHtml.includes('js/akra-shell-bridge.js?v=20261013.03'));
   assert.ok(indexHtml.includes('id="open-pospos-queue"'));
   assert.ok(indexHtml.includes('id="pospos-queue-badge"'));
@@ -182,7 +183,7 @@ test('renderHistory renders pospos_sync Thai label and compact changed field lab
   assert.match(html, /pospos-sync/);
 });
 
-test('products catalog triggers non-blocking queue badge load and ignores badge failures', async () => {
+test('products catalog triggers non-blocking queue badge load, caches 60s, and ignores badge failures', async () => {
   const f = createAppFixture();
   const pendingList = f.app.loadList();
   f.requests[0].resolve({ records: [{ id: 'p1', code: '001', name: 'สินค้า 1', active: true }], total: 1, counts: { all: 1, active: 1, inactive: 0 } });
@@ -198,24 +199,40 @@ test('products catalog triggers non-blocking queue badge load and ignores badge 
   assert.equal(f.node('pospos-queue-badge').textContent, '5');
   assert.equal(f.node('pospos-queue-badge').hidden, false);
 
+  // Search/filter/pagination and quick dataset switches within 60s reuse cached badge without re-fetching
+  f.click('next-page');
+  f.requests[2].resolve({ records: [{ id: 'p1b', code: '001B', name: 'สินค้า 1B', active: true }], total: 1, counts: { all: 1, active: 1, inactive: 0 } });
+  await settle();
+  f.flushTimers();
+  assert.equal(f.requests.length, 3, 'pagination must not refetch queue badge within 60s');
+
   // Switching to vendors hides the queue button
   f.app.runNavigation({ kind: 'dataset', dataset: 'vendors' });
   assert.equal(f.node('open-pospos-queue').hidden, true);
   assert.equal(f.node('pospos-queue-badge').hidden, true);
-  f.requests[2].resolve({ records: [], total: 0, counts: { all: 0, active: 0, inactive: 0 } });
+  f.requests[3].resolve({ records: [], total: 0, counts: { all: 0, active: 0, inactive: 0 } });
   await settle();
 
-  // Switch back to products and verify queue badge error does not break catalog
+  // Switch back to products within 60s still uses cached badge
   f.app.runNavigation({ kind: 'dataset', dataset: 'products' });
-  f.requests[3].resolve({ records: [{ id: 'p2', code: '002', name: 'สินค้า 2', active: true }], total: 1, counts: { all: 1, active: 1, inactive: 0 } });
+  f.requests[4].resolve({ records: [{ id: 'p2', code: '002', name: 'สินค้า 2', active: true }], total: 1, counts: { all: 1, active: 1, inactive: 0 } });
   await settle();
   f.flushTimers();
-  assert.equal(f.requests[4].action, 'posposQueueList');
-  f.requests[4].reject(Object.assign(new Error('network down'), { code: 'network_error' }));
+  assert.equal(f.requests.length, 5, 'cached queue badge stays valid across tab switch within 60s');
+  assert.equal(f.node('pospos-queue-badge').textContent, '5');
+
+  // Fresh session / uncached badge failure does not break catalog
+  const fFail = createAppFixture();
+  const pendingFail = fFail.app.loadList();
+  fFail.requests[0].resolve({ records: [{ id: 'p2', code: '002', name: 'สินค้า 2', active: true }], total: 1, counts: { all: 1, active: 1, inactive: 0 } });
+  await pendingFail;
+  fFail.flushTimers();
+  assert.equal(fFail.requests[1].action, 'posposQueueList');
+  fFail.requests[1].reject(Object.assign(new Error('network down'), { code: 'network_error' }));
   await settle();
-  assert.equal(f.app.state.listError, null);
-  assert.equal(f.app.state.records.length, 1);
-  assert.match(f.node('record-list').innerHTML, /สินค้า 2/);
+  assert.equal(fFail.app.state.listError, null);
+  assert.equal(fFail.app.state.records.length, 1);
+  assert.match(fFail.node('record-list').innerHTML, /สินค้า 2/);
 });
 
 test('queue view renders diffs with price formatting, all Thai warnings, and gates actions by manageProducts', async () => {
@@ -413,4 +430,52 @@ test('queue search, refresh, 99+ badge cap, and stale_queue_item recovery work c
   assert.equal(f.app.state.posposQueue.busyId, null);
   assert.match(f.node('pospos-queue-view').innerHTML, /รายการคิวนี้มีการอัปเดตแล้ว/);
   assert.equal(f.app.state.posposQueue.items[0].fingerprint, 'fp-new');
+});
+
+test('queue view supports offset pagination beyond 50 rows and resets offset on filter/search', async () => {
+  const f = createAppFixture(['viewMasterData', 'manageProducts']);
+  f.click('open-pospos-queue');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.requests[0].data)), {
+    dataset: 'products', status: 'pending', changeType: 'all', search: '', limit: 50, offset: 0
+  });
+  const makeItems = (start, count) => Array.from({ length: count }, (_, i) => ({
+    id: `q-${start + i}`, sku: `SKU-${start + i}`, changeType: 'new_product', status: 'pending',
+    proposed: { code: `SKU-${start + i}`, name: `สินค้า ${start + i}` }, diff: [], warnings: [], fingerprint: `fp-${start + i}`
+  }));
+  f.requests[0].resolve({
+    items: makeItems(1, 50), total: 120,
+    counts: { pending: 120, newProduct: 120, productUpdate: 0, approved: 0, dismissed: 0, resolved: 0 }
+  });
+  await settle();
+  let html = f.node('pospos-queue-view').innerHTML;
+  assert.match(html, /แสดง 1–50 จาก 120 รายการ/);
+  assert.match(html, /หน้า 1 จาก 3/);
+  assert.match(html, /data-action="queue-previous-page" disabled/);
+  assert.doesNotMatch(html, /data-action="queue-next-page" disabled/);
+
+  f.click('queue-next-page');
+  assert.equal(f.requests[1].data.offset, 50);
+  assert.equal(f.requests[1].data.limit, 50);
+  f.requests[1].resolve({
+    items: makeItems(51, 50), total: 120,
+    counts: { pending: 120, newProduct: 120, productUpdate: 0, approved: 0, dismissed: 0, resolved: 0 }
+  });
+  await settle();
+  html = f.node('pospos-queue-view').innerHTML;
+  assert.match(html, /แสดง 51–100 จาก 120 รายการ/);
+  assert.match(html, /หน้า 2 จาก 3/);
+
+  f.click('queue-previous-page');
+  assert.equal(f.requests[2].data.offset, 0);
+  f.requests[2].resolve({
+    items: makeItems(1, 50), total: 120,
+    counts: { pending: 120, newProduct: 120, productUpdate: 0, approved: 0, dismissed: 0, resolved: 0 }
+  });
+  await settle();
+
+  // Filter resets offset back to 0
+  f.app.state.posposQueue.offset = 50;
+  f.change('pospos-queue-status', 'approved');
+  assert.equal(f.requests[3].data.offset, 0);
+  assert.equal(f.requests[3].data.status, 'approved');
 });
